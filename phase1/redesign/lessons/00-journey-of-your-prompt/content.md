@@ -51,28 +51,19 @@ P1: **C**. JSON and text are forms the request takes on the way in. The model on
 
 This lesson keeps coming back to one picture: a request going through three boxes and back. The example data on each arrow is the real form of our prompt at that point.
 
-```
- ┌──────────────┐  HTTP + JSON                     ┌───────────────────────────┐
- │  Chat client │  {"messages":[{"role":"user",    │      API Server process   │
- │              │    "content":"What is the ..."}]}│  chat template, tokenizer │
- │  (your app)  │ ───────────────────────────────▶ │  detokenizer, HTTP stream │
- │              │ ◀─────────────────────────────── │                           │
- └──────────────┘  "The capital of France is Paris."└────────────┬──────────────┘
-                                                                │ ▲
-                         token IDs [151644, 8948, 198, ...]      │ │ new token IDs [785], [6722], ...
-                                                    (ZMQ)       ▼ │ (ZMQ)
-                                                   ┌──────────────┴────────────┐
-                                                   │   Engine Core process     │
-                                                   │ scheduler, KV cache mgr   │
-                                                   └────────────┬──────────────┘
-                                                                │ ▲
-                      "this step: request A, 30 tokens,        │ │ sampled token ID 785
-                        KV blocks [0, 1]"                       ▼ │
-                                                   ┌──────────────┴────────────┐
-                                                   │   GPU Worker              │
-                                                   │ model runner: forward     │
-                                                   │ pass + sampling           │
-                                                   └───────────────────────────┘
+```mermaid
+flowchart TB
+    C["Chat client<br/>(your app)"]
+    A["API Server process<br/>chat template, tokenizer,<br/>detokenizer, HTTP stream"]
+    E["Engine Core process<br/>scheduler, KV cache manager"]
+    W["GPU Worker<br/>model runner: forward pass + sampling"]
+
+    C -- "HTTP + JSON<br/>messages: What is the capital of France?" --> A
+    A -- "reply text<br/>The capital of France is Paris." --> C
+    A -- "ZMQ: token IDs<br/>151644, 8948, 198, ..." --> E
+    E -- "ZMQ: new token IDs<br/>785, 6722, ..." --> A
+    E -- "this step: request A, 30 tokens,<br/>KV blocks 0 and 1" --> W
+    W -- "sampled token ID<br/>785" --> E
 ```
 
 Every section below opens one box. When you get lost, come back to this picture.
@@ -230,11 +221,18 @@ The Engine Core is where requests wait their turn. Your prompt is rarely the onl
 
 A new request goes into the **waiting queue**. At each step the scheduler fills a token budget (`max_num_batched_tokens`, and at most `max_num_seqs` requests). Requests that are already running get budget first. Then waiting requests are admitted in order (FCFS, the default policy), as long as two conditions hold. The budget must have room, and the KV cache manager must be able to allocate enough KV cache **blocks** for the request's tokens. An admitted request moves to the **running queue**.
 
-```
-          step t                                 step t+1
- waiting: [ A (30 tok) ]               waiting: [ ]
- running: [ B, C ]          ──admit A─▶ running: [ B, C, A ]
- KV blocks free: 7                      KV blocks free: 5   (A got blocks [0, 1])
+```mermaid
+flowchart LR
+    subgraph before["step t"]
+        W1["waiting: A (30 tokens)"]
+        R1["running: B, C<br/>free KV blocks: 7"]
+    end
+    subgraph after["step t+1"]
+        W2["waiting: empty"]
+        R2["running: B, C, A<br/>free KV blocks: 5"]
+    end
+    W1 -- "admit A<br/>(A gets blocks 0 and 1)" --> R2
+    R1 -- "keep running" --> R2
 ```
 
 Using 16-token blocks, our 30-token prompt needs two blocks. It will need a third when it reaches its 33rd token. If memory runs out later, the scheduler **preempts** a running request: it frees that request's blocks and puts it back in the waiting queue, and the request's KV is recomputed when it is readmitted. vLLM does not swap the blocks out to CPU memory. Lessons 06–08 cover blocks, budgets and preemption in detail.
@@ -264,11 +262,14 @@ The GPU Worker holds the model weights. Its **model runner** turns the scheduled
 
 On our request's first step, all 30 prompt tokens go through the model in one pass. This is **prefill**. Along the way, each layer writes the keys and values for every prompt token into the request's KV blocks. The model produces a vector of scores (*logits*) over the whole vocabulary, about 151,000 entries for Qwen3, for the position after the last token. The **sampler** turns those scores into one chosen token ID, using the request's temperature, top-p and so on.
 
-```
- input IDs [151644, 8948, ..., 271]  (30 tokens)
-        │  prefill: embeddings → 28 transformer layers → logits [151,936]
-        ▼
- sample  ─▶  785  ("The")
+```mermaid
+flowchart TB
+    I["input IDs: 151644, 8948, ..., 271<br/>(30 tokens)"]
+    P["prefill: embeddings, then 28 transformer layers"]
+    L["logits: 151,936 scores"]
+    S["sampler"]
+    T["token ID 785<br/>(The)"]
+    I --> P --> L --> S --> T
 ```
 
 On every later step, the request contributes only its **one newest token**. This is **decode**. The keys and values of everything before it are already in the KV cache, so the model does not recompute them.
@@ -296,15 +297,25 @@ The Worker returns the sampled **token ID**, here 785, to the Engine Core. It do
 
 We now have one token, and a reply needs many. The Engine Core appends 785 to the request and checks whether the request is finished. If not, the request stays in the running queue, and the next step feeds 785 back in to produce the following token. At the same time, the Engine Core sends the new token ID over ZMQ to the API Server. The loop goes round, one token per step:
 
-```
- step 1 (prefill)  30 prompt tokens ─▶ 785     "The"
- step 2 (decode)   785               ─▶ 6722    " capital"
- step 3 (decode)   6722              ─▶ 315     " of"
- step 4 (decode)   315               ─▶ 9625    " France"
- step 5 (decode)   9625              ─▶ 374     " is"
- step 6 (decode)   374               ─▶ 12095   " Paris"
- step 7 (decode)   12095             ─▶ 13      "."
- step 8 (decode)   13                ─▶ 151645  <|im_end|>   ← stop
+```mermaid
+flowchart TB
+    S1["step 1, prefill<br/>input: 30 prompt tokens"]
+    S2["step 2, decode<br/>input: 785"]
+    S3["step 3, decode<br/>input: 6722"]
+    S4["step 4, decode<br/>input: 315"]
+    S5["step 5, decode<br/>input: 9625"]
+    S6["step 6, decode<br/>input: 374"]
+    S7["step 7, decode<br/>input: 12095"]
+    S8["step 8, decode<br/>input: 13"]
+    F["finish: stop token reached<br/>Engine Core frees the KV blocks"]
+    S1 -- "785 (The)" --> S2
+    S2 -- "6722 ( capital)" --> S3
+    S3 -- "315 ( of)" --> S4
+    S4 -- "9625 ( France)" --> S5
+    S5 -- "374 ( is)" --> S6
+    S6 -- "12095 ( Paris)" --> S7
+    S7 -- "13 (.)" --> S8
+    S8 -- "151645 (end-of-turn token)" --> F
 ```
 
 (Sampling is random, so a real run may word the answer differently. The token IDs shown are the real vocabulary entries for this text.)

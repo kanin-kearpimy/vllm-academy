@@ -27,3 +27,4 @@ Format:
 - Some tips on diagrams. Ideally, you should pick a small number of diagram families that can be reused throughout the explanation to explain various cases. Some useful kinds of diagrams:
   - A very simplified version of the UI that the user sees in the app, to explain UI changes.
   - A system diagram showing data flow or communication between components. Make sure to include example data here!
+- Always use **mermaid** for diagram
